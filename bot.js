@@ -1,11 +1,67 @@
 require("dotenv").config();
 
-const { Client, GatewayIntentBits, EmbedBuilder } = require("discord.js");
+const { Client, GatewayIntentBits, EmbedBuilder, REST, Routes } = require("discord.js");
 const token = process.env.BOT_TOKEN;
 const client = new Client({ intents: [GatewayIntentBits.Guilds] });
 const axios = require("axios");
 const fs = require("fs");
 const http = require("http");
+
+// The bot's application (client) ID. For Discord apps this is the same as the bot user ID.
+const CLIENT_ID = "1505413151900827648";
+
+// Runs the on-demand check once the bot is ready. Set inside the ready handler;
+// null until then, so /check replies that the bot is still starting up.
+let runCheck = null;
+
+// Register the /check slash command for the YouTube server (guild commands show up instantly).
+// Registration happens once at startup, independent of the login.
+(async () => {
+    try {
+        const guildId = process.env.SERVER_ID;
+        if (!guildId) {
+            console.error("SERVER_ID is missing. Cannot register the /check command.");
+            return;
+        }
+        const rest = new REST({ version: "10" }).setToken(token);
+        await rest.put(
+            Routes.applicationGuildCommands(CLIENT_ID, guildId),
+            { body: [{ name: "check", description: "Check all monitored YouTube channels for new Community posts now" }] }
+        );
+        console.info("Registered the /check command.");
+    } catch (error) {
+        console.error("Could not register the /check command:", error.message);
+    }
+})();
+
+client.on("interactionCreate", async (interaction) => {
+    if (!interaction.isChatInputCommand()) return;
+    if (interaction.commandName !== "check") return;
+
+    await interaction.deferReply();
+
+    if (typeof runCheck !== "function") {
+        await interaction.editReply("The bot is still starting up or isn't set up yet. Try again in a moment.");
+        return;
+    }
+
+    try {
+        const result = await runCheck();
+        const lines = [`Checked ${result.checked} channel(s).`];
+        if (result.newPosts > 0) {
+            lines.push(`${result.newPosts} new post(s) posted to #youtube-post.`);
+        } else {
+            lines.push("No new posts.");
+        }
+        if (result.failed.length > 0) {
+            lines.push(`Couldn't check: ${result.failed.join(", ")} (API error — likely out of credits).`);
+        }
+        await interaction.editReply(lines.join("\n"));
+    } catch (error) {
+        console.error("Error running /check:", error);
+        await interaction.editReply("Something went wrong running the check. Try again in a moment.");
+    }
+});
 
 const PORT = process.env.PORT || 10000;
 http.createServer((req, res) => {
@@ -54,7 +110,7 @@ client.once("ready", () => {
         .split(",")
         .map((name) => name.trim());
 
-    console.info(`Monitoring ${channelIds.length} YouTube channel(s).`);
+    console.info(`Monitoring ${channelIds.length} YouTube channel(s) via /check (on-demand, no automatic checks).`);
 
     // Optional one-time startup test. Set TEST_MODE=true in Render to send a test message.
     // Turn it back off after the test so restarts do not create repeated test messages.
@@ -68,15 +124,23 @@ client.once("ready", () => {
             .catch((error) => console.error("Could not send test notification:", error));
     }
 
-    callAllChannels();
-// Check continuously, every 10 seconds.
-    setInterval(callAllChannels, 300000);
+    // Checks run only when someone uses /check in Discord — no automatic polling,
+    // so API credits are spent only on demand (1 credit per channel per check).
+    runCheck = callAllChannels;
 
     async function callAllChannels() {
+        let totalNew = 0;
+        const failed = [];
         for (const [index, channelId] of channelIds.entries()) {
             const channelName = channelNames[index] || `YouTube Channel ${index + 1}`;
-            await callAPI(channelId, channelName);
+            const count = await callAPI(channelId, channelName);
+            if (count === null) {
+                failed.push(channelName);
+            } else {
+                totalNew += count;
+            }
         }
+        return { checked: channelIds.length, newPosts: totalNew, failed };
     }
 
     async function callAPI(channelId, channelName) {
@@ -92,7 +156,7 @@ client.once("ready", () => {
 
             if (!Array.isArray(communityPosts) || communityPosts.length === 0) {
                 console.info(`[${channelName}] No community posts were returned.`);
-                return;
+                return 0;
             }
 
             const normalizedPosts = communityPosts
@@ -101,7 +165,7 @@ client.once("ready", () => {
 
             if (normalizedPosts.length === 0) {
                 console.info(`[${channelName}] The API returned no usable community posts.`);
-                return;
+                return 0;
             }
 
             const newPostID = normalizedPosts[0].id;
@@ -113,14 +177,14 @@ client.once("ready", () => {
 
             if (lastPostID === newPostID) {
                 console.info(`[${channelName}] No new posts.`);
-                return;
+                return 0;
             }
 
             if (!lastPostID) {
                 console.info(`[${channelName}] First run. Saving the latest post without sending old posts.`);
                 lastPostIDs[channelId] = newPostID;
                 writeLastPostIDs(lastPostIDs);
-                return;
+                return 0;
             }
 
             const previousIndex = normalizedPosts.findIndex((post) => post.id === lastPostID);
@@ -128,11 +192,12 @@ client.once("ready", () => {
             if (previousIndex === -1) {
                 console.info(`[${channelName}] Previous post was not found. Sending the latest post only.`);
                 postContent([normalizedPosts[0]], newPostID, channelName, channelId);
-                return;
+                return 1;
             }
 
             const newPosts = normalizedPosts.slice(0, previousIndex);
             postContent(newPosts, newPostID, channelName, channelId);
+            return newPosts.length;
         } catch (error) {
             const status = error.response?.status;
             const apiMessage = error.response?.data;
@@ -140,6 +205,7 @@ client.once("ready", () => {
             if (apiMessage) {
                 console.error("API response:", JSON.stringify(apiMessage));
             }
+            return null;
         }
     }
 
