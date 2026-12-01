@@ -14,52 +14,78 @@ const CLIENT_ID = "1505413151900827648";
 // null until then, so /check replies that the bot is still starting up.
 let runCheck = null;
 
-// Register the /check slash command for the YouTube server (guild commands show up instantly).
-// Registration happens once at startup, independent of the login.
+// Sends the newest post from each channel on demand. Same pattern as runCheck.
+let runLatest = null;
+
+// Register the /check and /latest slash commands for the YouTube server
+// (guild commands show up instantly). Registration happens once at startup,
+// independent of the login.
 (async () => {
     try {
         const guildId = process.env.SERVER_ID;
         if (!guildId) {
-            console.error("SERVER_ID is missing. Cannot register the /check command.");
+            console.error("SERVER_ID is missing. Cannot register the slash commands.");
             return;
         }
         const rest = new REST({ version: "10" }).setToken(token);
         await rest.put(
             Routes.applicationGuildCommands(CLIENT_ID, guildId),
-            { body: [{ name: "check", description: "Check all monitored YouTube channels for new Community posts now" }] }
+            { body: [
+                { name: "check", description: "Check all monitored YouTube channels for new Community posts now" },
+                { name: "latest", description: "Send the newest Community post from each monitored channel to #youtube-post now" }
+            ] }
         );
-        console.info("Registered the /check command.");
+        console.info("Registered the /check and /latest commands.");
     } catch (error) {
-        console.error("Could not register the /check command:", error.message);
+        console.error("Could not register the slash commands:", error.message);
     }
 })();
 
 client.on("interactionCreate", async (interaction) => {
     if (!interaction.isChatInputCommand()) return;
-    if (interaction.commandName !== "check") return;
+    if (interaction.commandName !== "check" && interaction.commandName !== "latest") return;
 
     await interaction.deferReply();
 
-    if (typeof runCheck !== "function") {
-        await interaction.editReply("The bot is still starting up or isn't set up yet. Try again in a moment.");
+    if (interaction.commandName === "check") {
+        if (typeof runCheck !== "function") {
+            await interaction.editReply("The bot is still starting up or isn't set up yet. Try again in a moment.");
+            return;
+        }
+        try {
+            const result = await runCheck();
+            const lines = [`Checked ${result.checked} channel(s).`];
+            if (result.newPosts > 0) {
+                lines.push(`${result.newPosts} new post(s) posted to #youtube-post.`);
+            } else {
+                lines.push("No new posts.");
+            }
+            if (result.failed.length > 0) {
+                lines.push(`Couldn't check: ${result.failed.join(", ")} (API error — likely out of credits).`);
+            }
+            await interaction.editReply(lines.join("\n"));
+        } catch (error) {
+            console.error("Error running /check:", error);
+            await interaction.editReply("Something went wrong running the check. Try again in a moment.");
+        }
         return;
     }
 
+    // /latest
+    if (typeof runLatest !== "function") {
+        await interaction.editReply("The bot is still starting up or isn't set up yet. Try again in a moment.");
+        return;
+    }
     try {
-        const result = await runCheck();
-        const lines = [`Checked ${result.checked} channel(s).`];
-        if (result.newPosts > 0) {
-            lines.push(`${result.newPosts} new post(s) posted to #youtube-post.`);
-        } else {
-            lines.push("No new posts.");
-        }
+        const result = await runLatest();
+        const lines = [`Sent the newest post from ${result.sent} of ${result.checked} channel(s) to #youtube-post.`];
         if (result.failed.length > 0) {
-            lines.push(`Couldn't check: ${result.failed.join(", ")} (API error — likely out of credits).`);
+            lines.push(`Couldn't fetch: ${result.failed.join(", ")} (API error — likely out of credits).`);
         }
         await interaction.editReply(lines.join("\n"));
     } catch (error) {
-        console.error("Error running /check:", error);
-        await interaction.editReply("Something went wrong running the check. Try again in a moment.");
+        console.error("Error running /latest:", error);
+        await interaction.editReply("Something went wrong sending the latest posts. Try again in a moment.");
     }
 });
 
@@ -110,7 +136,7 @@ client.once("ready", () => {
         .split(",")
         .map((name) => name.trim());
 
-    console.info(`Monitoring ${channelIds.length} YouTube channel(s) via /check (on-demand, no automatic checks).`);
+    console.info(`Monitoring ${channelIds.length} YouTube channel(s) via /check and /latest (on-demand, no automatic checks).`);
 
     // Optional one-time startup test. Set TEST_MODE=true in Render to send a test message.
     // Turn it back off after the test so restarts do not create repeated test messages.
@@ -124,9 +150,10 @@ client.once("ready", () => {
             .catch((error) => console.error("Could not send test notification:", error));
     }
 
-    // Checks run only when someone uses /check in Discord — no automatic polling,
-    // so API credits are spent only on demand (1 credit per channel per check).
+    // Checks run only when someone uses /check or /latest in Discord — no automatic polling,
+    // so API credits are spent only on demand (1 credit per channel per command run).
     runCheck = callAllChannels;
+    runLatest = latestAllChannels;
 
     async function callAllChannels() {
         let totalNew = 0;
@@ -143,7 +170,9 @@ client.once("ready", () => {
         return { checked: channelIds.length, newPosts: totalNew, failed };
     }
 
-    async function callAPI(channelId, channelName) {
+    // Fetches a channel's community posts. Returns the normalized list,
+    // an empty list when the API returns nothing usable, or null on error.
+    async function fetchPosts(channelId, channelName) {
         try {
             console.info(`[${channelName}] Checking for Community posts...`);
             const response = await axios.get(apiUrl, {
@@ -155,16 +184,52 @@ client.once("ready", () => {
             const communityPosts = payload?.items || payload?.posts || payload?.communityPosts || [];
 
             if (!Array.isArray(communityPosts) || communityPosts.length === 0) {
-                console.info(`[${channelName}] No community posts were returned.`);
-                return 0;
+                return [];
             }
 
-            const normalizedPosts = communityPosts
+            return communityPosts
                 .map((item) => item?.post || item)
                 .filter((post) => post && post.id);
+        } catch (error) {
+            const status = error.response?.status;
+            const apiMessage = error.response?.data;
+            console.error(`[${channelName}] YouTube API request failed:`, status || error.message);
+            if (apiMessage) {
+                console.error("API response:", JSON.stringify(apiMessage));
+            }
+            return null;
+        }
+    }
 
+    // /latest: sends the newest post from each channel to Discord right now,
+    // even if it was already seen. Updates the saved baseline so /check won't re-send it.
+    async function latestAllChannels() {
+        let totalSent = 0;
+        const failed = [];
+        for (const [index, channelId] of channelIds.entries()) {
+            const channelName = channelNames[index] || `YouTube Channel ${index + 1}`;
+            const normalizedPosts = await fetchPosts(channelId, channelName);
+            if (normalizedPosts === null) {
+                failed.push(channelName);
+                continue;
+            }
             if (normalizedPosts.length === 0) {
-                console.info(`[${channelName}] The API returned no usable community posts.`);
+                console.info(`[${channelName}] No community posts were returned.`);
+                continue;
+            }
+            const latest = normalizedPosts[0];
+            postContent([latest], latest.id, channelName, channelId);
+            totalSent += 1;
+        }
+        return { checked: channelIds.length, sent: totalSent, failed };
+    }
+
+    async function callAPI(channelId, channelName) {
+        try {
+            const normalizedPosts = await fetchPosts(channelId, channelName);
+            if (normalizedPosts === null) return null;
+            if (normalizedPosts.length === 0) {
+                console.info(`[${channelName}] No community posts were returned.`);
                 return 0;
             }
 
