@@ -136,7 +136,7 @@ client.once("ready", () => {
         .split(",")
         .map((name) => name.trim());
 
-    console.info(`Monitoring ${channelIds.length} YouTube channel(s): auto-check every 30 minutes, plus /check and /latest on demand.`);
+    console.info(`Monitoring ${channelIds.length} YouTube channel(s): auto-check every hour, plus /check and /latest on demand.`);
 
     // Optional one-time startup test. Set TEST_MODE=true in Render to send a test message.
     // Turn it back off after the test so restarts do not create repeated test messages.
@@ -150,12 +150,12 @@ client.once("ready", () => {
             .catch((error) => console.error("Could not send test notification:", error));
     }
 
-    // Automatic checks every 30 minutes: when a channel posts something new, it is
+    // Automatic checks every hour: when a channel posts something new, it is
     // sent to #youtube-post by itself (1 credit per channel per check — 4 credits
-    // every 30 minutes, about 192 a day). /check and /latest still work on demand.
+    // every hour, about 96 a day). /check and /latest still work on demand.
     // No startup check here: on a fresh deploy the first automatic check seeds the
     // baseline without sending old posts, so only genuinely new posts get sent after that.
-    setInterval(callAllChannels, 1800000);
+    setInterval(callAllChannels, 3600000);
     runCheck = callAllChannels;
     runLatest = latestAllChannels;
 
